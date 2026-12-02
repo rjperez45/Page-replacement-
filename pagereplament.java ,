@@ -1,0 +1,617 @@
+import java.awt.BorderLayout;
+import java.awt.Color;
+import java.awt.Component;
+import java.awt.Dimension;
+import java.awt.Font;
+import java.awt.GridBagConstraints;
+import java.awt.GridBagLayout;
+import java.awt.Insets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import javax.swing.BorderFactory;
+import javax.swing.Box;
+import javax.swing.BoxLayout;
+import javax.swing.JButton;
+import javax.swing.JComboBox;
+import javax.swing.JFrame;
+import javax.swing.JLabel;
+import javax.swing.JOptionPane;
+import javax.swing.JPanel;
+import javax.swing.JScrollPane;
+import javax.swing.JTabbedPane;
+import javax.swing.JTable;
+import javax.swing.JTextArea;
+import javax.swing.JTextField;
+import javax.swing.SwingUtilities;
+import javax.swing.UIManager;
+import javax.swing.UnsupportedLookAndFeelException;
+import javax.swing.border.EmptyBorder;
+import javax.swing.table.DefaultTableCellRenderer;
+import javax.swing.table.DefaultTableModel;
+
+/**
+ * PT 101 - Final Project | Topic 2: Page Replacement Algorithm Simulator
+ *
+ * Algorithms : FIFO, LRU (Least Recently Used), OPTIMAL
+ * Compatible : Java 8 or newer
+ *
+ * Run GUI  : java PageReplacementSimulator
+ * Run tests: java PageReplacementSimulator --test
+ *
+ * Replacement rules (state these during the demo):
+ *   FIFO    - replace the page that has been in memory the longest.
+ *   LRU     - replace the page whose most recent use is the oldest.
+ *   OPTIMAL - replace the page whose next use is farthest in the future;
+ *             a page that is never used again is replaced first
+ *             (ties: the lowest-numbered frame).
+ *
+ * File layout:
+ *   1. Core logic   (algorithms, no GUI)  - simulate(), victim selectors
+ *   2. Input parsing and validation
+ *   3. GUI          (main window, result panels, comparison panel)
+ *   4. Self-test and main()
+ */
+class PageReplacementSimulator extends JFrame {
+
+    // =====================================================================
+    // 1. CORE LOGIC
+    // =====================================================================
+
+    enum Algorithm { FIFO, LRU, OPTIMAL }
+
+    /** One row of the frame-by-frame trace. */
+    static class TraceRow {
+        final int step;
+        final int page;
+        final List<Integer> frames;   // snapshot after this reference
+        final boolean hit;
+        final String action;
+
+        TraceRow(int step, int page, List<Integer> frames, boolean hit, String action) {
+            this.step = step;
+            this.page = page;
+            this.frames = new ArrayList<>(frames);
+            this.hit = hit;
+            this.action = action;
+        }
+    }
+
+    /** Everything produced by simulating one algorithm. */
+    static class SimulationResult {
+        final Algorithm algorithm;
+        final List<TraceRow> trace = new ArrayList<>();
+        int hits;
+        int faults;
+        int total;
+        List<Integer> finalFrames = new ArrayList<>();
+
+        SimulationResult(Algorithm algorithm) { this.algorithm = algorithm; }
+
+        double hitRate()   { return total == 0 ? 0 : hits * 100.0 / total; }
+        double faultRate() { return total == 0 ? 0 : faults * 100.0 / total; }
+    }
+
+    static SimulationResult simulate(List<Integer> refs, int capacity, Algorithm algorithm) {
+        SimulationResult result = new SimulationResult(algorithm);
+        result.total = refs.size();
+
+        List<Integer> frames = new ArrayList<>();          // index = frame number - 1
+        Map<Integer, Integer> lastUsed = new HashMap<>();  // page -> last reference index (LRU)
+        int fifoPointer = 0;                               // next frame FIFO will replace
+
+        for (int i = 0; i < refs.size(); i++) {
+            int page = refs.get(i);
+            boolean hit = frames.contains(page);
+            String action;
+
+            if (hit) {
+                result.hits++;
+                action = "Already in memory";
+            } else {
+                result.faults++;
+                if (frames.size() < capacity) {
+                    frames.add(page);
+                    action = "Loaded into empty frame " + frames.size();
+                } else {
+                    int index;
+                    switch (algorithm) {
+                        case FIFO -> {
+                            index = fifoPointer;
+                            fifoPointer = (fifoPointer + 1) % capacity;
+                        }
+                        case LRU -> index = lruVictim(frames, lastUsed);
+                        default -> index = optimalVictim(frames, refs, i);
+                    }
+                    int removed = frames.set(index, page);
+                    action = "Replaced page " + removed + " in frame " + (index + 1);
+                }
+            }
+            lastUsed.put(page, i);
+            result.trace.add(new TraceRow(i + 1, page, frames, hit, action));
+        }
+        result.finalFrames = new ArrayList<>(frames);
+        return result;
+    }
+
+    /** LRU: the frame whose page was used the longest time ago. */
+    private static int lruVictim(List<Integer> frames, Map<Integer, Integer> lastUsed) {
+        int victim = 0;
+        int oldest = Integer.MAX_VALUE;
+        for (int f = 0; f < frames.size(); f++) {
+            int usedAt = lastUsed.get(frames.get(f));
+            if (usedAt < oldest) {
+                oldest = usedAt;
+                victim = f;
+            }
+        }
+        return victim;
+    }
+
+    /** OPTIMAL: the frame whose page is needed farthest in the future (or never). */
+    private static int optimalVictim(List<Integer> frames, List<Integer> refs, int current) {
+        int victim = 0;
+        int farthest = -1;
+        for (int f = 0; f < frames.size(); f++) {
+            int page = frames.get(f);
+            int nextUse = Integer.MAX_VALUE;               // MAX = never used again
+            for (int j = current + 1; j < refs.size(); j++) {
+                if (refs.get(j) == page) {
+                    nextUse = j;
+                    break;
+                }
+            }
+            if (nextUse == Integer.MAX_VALUE) return f;    // never used again: best victim
+            if (nextUse > farthest) {
+                farthest = nextUse;
+                victim = f;
+            }
+        }
+        return victim;
+    }
+
+    // =====================================================================
+    // 2. INPUT PARSING AND VALIDATION
+    // =====================================================================
+
+    static List<Integer> parseReferences(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            throw new IllegalArgumentException("Page-reference string cannot be empty.");
+        }
+        String text = raw.trim();
+        if (text.startsWith(",") || text.endsWith(",") || text.matches(".*,\\s*,.*")) {
+            throw new IllegalArgumentException(
+                    "Invalid format. Separate page numbers with single commas or spaces.");
+        }
+        List<Integer> values = new ArrayList<>();
+        for (String token : text.split("[,\\s]+")) {
+            try {
+                int value = Integer.parseInt(token);
+                if (value < 0) {
+                    throw new IllegalArgumentException("Page numbers must be zero or positive.");
+                }
+                values.add(value);
+            } catch (NumberFormatException ex) {
+                throw new IllegalArgumentException(
+                        "Invalid page reference \"" + token + "\". Use whole numbers only.");
+            }
+        }
+        if (values.size() > 500) {
+            throw new IllegalArgumentException("Please enter no more than 500 page references.");
+        }
+        return values;
+    }
+
+    static int parseFrameCount(String raw) {
+        try {
+            int count = Integer.parseInt(raw.trim());
+            if (count < 1 || count > 20) {
+                throw new IllegalArgumentException("Number of frames must be from 1 to 20.");
+            }
+            return count;
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException("Number of frames must be a whole number.");
+        }
+    }
+
+    // =====================================================================
+    // 3. GUI
+    // =====================================================================
+
+    /** Ready-made inputs; the last two show anomaly with FIFO. */
+    private static class Preset {
+        final String name, refs, frames;
+        Preset(String name, String refs, String frames) {
+            this.name = name; this.refs = refs; this.frames = frames;
+        }
+        @Override public String toString() { return name; }
+    }
+
+    private static final Preset[] PRESETS = {
+        new Preset("Test 1 Textbook string", "7, 0, 1, 2, 0, 3, 0, 4, 2, 3, 0, 3, 2, 1, 2, 0, 1, 7, 0, 1", "4"),
+        new Preset("Test 2 Belady's string", "1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5", "3"),
+        new Preset("Test 3 Belady's anomaly", "1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5", "4"),
+        new Preset("Short sample", "9, 0, 1, 2, 4, 3, 0, 4", "3"),
+    };
+
+    private static final Color NAVY      = new Color(28, 52, 84);
+    private static final Color GREY_TEXT = new Color(90, 100, 115);
+    private static final Color HIT_BG    = new Color(226, 245, 233);
+    private static final Color FAULT_BG  = new Color(253, 232, 232);
+
+    private final JTextField referenceField = new JTextField(PRESETS[0].refs);
+    private final JTextField frameField = new JTextField(PRESETS[0].frames, 5);
+    private final JComboBox<Preset> presetBox = new JComboBox<>(PRESETS);
+    private final JTabbedPane tabs = new JTabbedPane();
+    private final JLabel statusLabel = new JLabel(" ");
+
+    private final ResultPanel fifoPanel = new ResultPanel();
+    private final ResultPanel lruPanel = new ResultPanel();
+    private final ResultPanel optimalPanel = new ResultPanel();
+    private final ComparisonPanel comparisonPanel = new ComparisonPanel();
+
+    public PageReplacementSimulator() {
+        super("Page Replacement Algorithm Simulator");
+        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setMinimumSize(new Dimension(900, 650));
+        setSize(1100, 740);
+        setLocationRelativeTo(null);
+
+        JPanel root = new JPanel(new BorderLayout(12, 12));
+        root.setBorder(new EmptyBorder(16, 18, 14, 18));
+        root.setBackground(new Color(245, 247, 250));
+        setContentPane(root);
+
+        root.add(buildTop(), BorderLayout.NORTH);
+
+        tabs.addTab("FIFO", fifoPanel);
+        tabs.addTab("LRU", lruPanel);
+        tabs.addTab("OPTIMAL", optimalPanel);
+        tabs.addTab("Comparison", comparisonPanel);
+        root.add(tabs, BorderLayout.CENTER);
+
+        statusLabel.setBorder(new EmptyBorder(5, 2, 0, 2));
+        root.add(statusLabel, BorderLayout.SOUTH);
+
+        runSimulation();
+    }
+
+    private JPanel buildTop() {
+        JLabel heading = new JLabel("PAGE REPLACEMENT ALGORITHM SIMULATOR");
+        heading.setFont(new Font("SansSerif", Font.BOLD, 22));
+        heading.setForeground(NAVY);
+
+        JLabel subtitle = new JLabel("Simulate FIFO, Least Recently Used (LRU), and Optimal page replacement");
+        subtitle.setFont(new Font("SansSerif", Font.PLAIN, 13));
+        subtitle.setForeground(GREY_TEXT);
+
+        JPanel titlePanel = new JPanel();
+        titlePanel.setOpaque(false);
+        titlePanel.setLayout(new BoxLayout(titlePanel, BoxLayout.Y_AXIS));
+        titlePanel.add(heading);
+        titlePanel.add(Box.createVerticalStrut(5));
+        titlePanel.add(subtitle);
+
+        JButton runButton = new JButton("Run Simulation");
+        JButton clearButton = new JButton("Clear");
+        stylePrimary(runButton);
+        styleSecondary(clearButton);
+
+        JPanel inputPanel = new JPanel(new GridBagLayout());
+        inputPanel.setBackground(Color.WHITE);
+        inputPanel.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(new Color(218, 224, 232)),
+                new EmptyBorder(12, 12, 12, 12)));
+        GridBagConstraints c = new GridBagConstraints();
+        c.insets = new Insets(5, 6, 5, 6);
+        c.anchor = GridBagConstraints.WEST;
+
+        // Row 0: references, frames, buttons
+        c.gridx = 0; c.gridy = 0;
+        inputPanel.add(new JLabel("Page references:"), c);
+        c.gridx = 1; c.weightx = 1; c.fill = GridBagConstraints.HORIZONTAL;
+        inputPanel.add(referenceField, c);
+        c.gridx = 2; c.weightx = 0; c.fill = GridBagConstraints.NONE;
+        inputPanel.add(new JLabel("Number of frames:"), c);
+        c.gridx = 3;
+        inputPanel.add(frameField, c);
+        c.gridx = 4; c.insets = new Insets(5, 10, 5, 5);
+        inputPanel.add(runButton, c);
+        c.gridx = 5; c.insets = new Insets(5, 4, 5, 4);
+        inputPanel.add(clearButton, c);
+
+        // Row 1: preset test cases
+        c.insets = new Insets(5, 6, 5, 6);
+        c.gridx = 0; c.gridy = 1;
+        inputPanel.add(new JLabel("Test cases:"), c);
+        c.gridx = 1; c.fill = GridBagConstraints.NONE;
+        inputPanel.add(presetBox, c);
+
+        JPanel top = new JPanel(new BorderLayout(0, 12));
+        top.setOpaque(false);
+        top.add(titlePanel, BorderLayout.NORTH);
+        top.add(inputPanel, BorderLayout.CENTER);
+
+        runButton.addActionListener(e -> runSimulation());
+        referenceField.addActionListener(e -> runSimulation());   // Enter key
+        frameField.addActionListener(e -> runSimulation());
+        clearButton.addActionListener(e -> clearAll());
+        presetBox.addActionListener(e -> {
+            Preset p = (Preset) presetBox.getSelectedItem();
+            if (p != null) {
+                referenceField.setText(p.refs);
+                frameField.setText(p.frames);
+                runSimulation();
+            }
+        });
+        return top;
+    }
+
+    private void stylePrimary(JButton b) {
+        b.setFocusPainted(false);
+        b.setOpaque(true);
+        b.setBackground(new Color(38, 99, 168));
+        b.setForeground(Color.BLACK);
+        b.setFont(new Font("SansSerif", Font.BOLD, 12));
+    }
+
+    private void styleSecondary(JButton b) {
+        b.setFocusPainted(false);
+        b.setFont(new Font("SansSerif", Font.BOLD, 12));
+    }
+
+    private void runSimulation() {
+        try {
+            List<Integer> refs = parseReferences(referenceField.getText());
+            int frameCount = parseFrameCount(frameField.getText());
+
+            SimulationResult fifo = simulate(refs, frameCount, Algorithm.FIFO);
+            SimulationResult lru = simulate(refs, frameCount, Algorithm.LRU);
+            SimulationResult optimal = simulate(refs, frameCount, Algorithm.OPTIMAL);
+
+            fifoPanel.display(fifo, frameCount);
+            lruPanel.display(lru, frameCount);
+            optimalPanel.display(optimal, frameCount);
+            comparisonPanel.display(Arrays.asList(fifo, lru, optimal));
+
+            setStatus("Simulation completed. " + refs.size() + " page references processed using "
+                    + frameCount + " frame(s).", new Color(30, 120, 75));
+        } catch (IllegalArgumentException ex) {
+            JOptionPane.showMessageDialog(this, ex.getMessage(), "Invalid Input", JOptionPane.ERROR_MESSAGE);
+            setStatus("Please correct the input and try again.", new Color(180, 55, 55));
+        }
+    }
+
+    private void clearAll() {
+        referenceField.setText("");
+        frameField.setText("");
+        fifoPanel.clear();
+        lruPanel.clear();
+        optimalPanel.clear();
+        comparisonPanel.clear();
+        setStatus("Inputs and results cleared.", GREY_TEXT);
+        referenceField.requestFocusInWindow();
+    }
+
+    private void setStatus(String text, Color color) {
+        statusLabel.setText(text);
+        statusLabel.setForeground(color);
+    }
+
+    /** Non-editable table model. */
+    private static DefaultTableModel readOnlyModel() {
+        return new DefaultTableModel() {
+            @Override public boolean isCellEditable(int row, int column) { return false; }
+        };
+    }
+
+    // ---------------------------------------------------------------------
+    // Result panel: one per algorithm (trace table + totals + final frames)
+    // ---------------------------------------------------------------------
+    private static class ResultPanel extends JPanel {
+        private final JLabel metrics = new JLabel(" ");
+        private final JLabel finalLabel = new JLabel(" ");
+        private final DefaultTableModel model = readOnlyModel();
+        private final JTable table = new JTable(model);
+
+        ResultPanel() {
+            super(new BorderLayout(8, 8));
+            setBorder(new EmptyBorder(12, 12, 12, 12));
+            setBackground(Color.WHITE);
+
+            metrics.setFont(new Font("SansSerif", Font.BOLD, 13));
+            metrics.setForeground(new Color(35, 65, 100));
+            finalLabel.setFont(new Font("SansSerif", Font.BOLD, 13));
+            finalLabel.setForeground(new Color(35, 65, 100));
+
+            table.setFont(new Font("SansSerif", Font.PLAIN, 12));
+            table.setRowHeight(25);
+            table.getTableHeader().setFont(new Font("SansSerif", Font.BOLD, 12));
+            table.getTableHeader().setReorderingAllowed(false);
+            table.setAutoResizeMode(JTable.AUTO_RESIZE_OFF);
+            table.setDefaultRenderer(Object.class, new TraceRenderer());
+
+            add(metrics, BorderLayout.NORTH);
+            add(new JScrollPane(table), BorderLayout.CENTER);
+            add(finalLabel, BorderLayout.SOUTH);
+        }
+
+        void display(SimulationResult r, int frameCount) {
+            String[] columns = new String[frameCount + 4];
+            columns[0] = "Step";
+            columns[1] = "Reference";
+            for (int i = 0; i < frameCount; i++) columns[i + 2] = "Frame " + (i + 1);
+            columns[frameCount + 2] = "Result";
+            columns[frameCount + 3] = "Action";
+            model.setColumnIdentifiers(columns);
+            model.setRowCount(0);
+
+            for (TraceRow row : r.trace) {
+                Object[] data = new Object[frameCount + 4];
+                data[0] = row.step;
+                data[1] = row.page;
+                for (int i = 0; i < frameCount; i++) {
+                    data[i + 2] = i < row.frames.size() ? (Object) row.frames.get(i) : "-";
+                }
+                data[frameCount + 2] = row.hit ? "HIT" : "FAULT";
+                data[frameCount + 3] = row.action;
+                model.addRow(data);
+            }
+
+            // Column widths (set after identifiers so the columns exist)
+            for (int i = 0; i < frameCount + 3; i++) {
+                table.getColumnModel().getColumn(i).setPreferredWidth(i == 1 ? 80 : 70);
+            }
+            table.getColumnModel().getColumn(frameCount + 3).setPreferredWidth(260);
+
+            metrics.setText(String.format(
+                    "%s   |   Hits: %d   |   Faults: %d   |   Hit rate: %.2f%%   |   Fault rate: %.2f%%",
+                    r.algorithm, r.hits, r.faults, r.hitRate(), r.faultRate()));
+            finalLabel.setText("Final frames: " + r.finalFrames);
+        }
+
+        void clear() {
+            model.setRowCount(0);
+            model.setColumnCount(0);
+            metrics.setText(" ");
+            finalLabel.setText(" ");
+        }
+    }
+
+    /** Colors each row green (HIT) or red (FAULT) using the Result column. */
+    private static class TraceRenderer extends DefaultTableCellRenderer {
+        @Override
+        public Component getTableCellRendererComponent(JTable table, Object value, boolean isSelected,
+                boolean hasFocus, int row, int column) {
+            Component c = super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column);
+            int last = table.getColumnCount() - 1;
+            int resultCol = last - 1;
+            setHorizontalAlignment(column == last ? LEFT : CENTER);
+            if (!isSelected) {
+                boolean hit = "HIT".equals(String.valueOf(table.getValueAt(row, resultCol)));
+                c.setBackground(hit ? HIT_BG : FAULT_BG);
+                c.setForeground(Color.BLACK);
+            }
+            setFont(table.getFont().deriveFont(column == resultCol ? Font.BOLD : Font.PLAIN));
+            return c;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Comparison panel: summary table + short conclusion
+    // ---------------------------------------------------------------------
+    private static class ComparisonPanel extends JPanel {
+        private final DefaultTableModel model = readOnlyModel();
+        private final JTable table = new JTable(model);
+        private final JTextArea summary = new JTextArea(5, 40);
+
+        ComparisonPanel() {
+            super(new BorderLayout(8, 12));
+            setBorder(new EmptyBorder(12, 12, 12, 12));
+            setBackground(Color.WHITE);
+
+            model.setColumnIdentifiers(new String[] {
+                "Algorithm", "Hits", "Faults", "Hit rate", "Fault rate", "Final frames" });
+            table.setFont(new Font("SansSerif", Font.PLAIN, 13));
+            table.setRowHeight(28);
+            table.getTableHeader().setFont(new Font("SansSerif", Font.BOLD, 13));
+            table.getTableHeader().setReorderingAllowed(false);
+            DefaultTableCellRenderer center = new DefaultTableCellRenderer();
+            center.setHorizontalAlignment(DefaultTableCellRenderer.CENTER);
+            table.setDefaultRenderer(Object.class, center);
+
+            summary.setEditable(false);
+            summary.setLineWrap(true);
+            summary.setWrapStyleWord(true);
+            summary.setFont(new Font("SansSerif", Font.PLAIN, 13));
+            summary.setBorder(new EmptyBorder(8, 8, 8, 8));
+            summary.setBackground(new Color(245, 247, 250));
+
+            add(new JScrollPane(table), BorderLayout.CENTER);
+            add(summary, BorderLayout.SOUTH);
+        }
+
+        void display(List<SimulationResult> results) {
+            model.setRowCount(0);
+            int fewest = Integer.MAX_VALUE;
+            for (SimulationResult r : results) {
+                model.addRow(new Object[] {
+                    r.algorithm, r.hits, r.faults,
+                    String.format("%.2f%%", r.hitRate()),
+                    String.format("%.2f%%", r.faultRate()),
+                    r.finalFrames.toString() });
+                fewest = Math.min(fewest, r.faults);
+            }
+
+            List<String> best = new ArrayList<>();
+            for (SimulationResult r : results) {
+                if (r.faults == fewest) best.add(r.algorithm.toString());
+            }
+            StringBuilder sb = new StringBuilder();
+            if (best.size() == results.size()) {
+                sb.append("All algorithms produced the same number of page faults (").append(fewest).append(").");
+            } else {
+                sb.append("Fewest page faults: ").append(String.join(" and ", best))
+            .append(" (").append(fewest).append(").");
+            }
+            sb.append("\nOPTIMAL gives the minimum possible faults but needs future knowledge, so it is used as a benchmark. LRU approximates it using past usage. FIFO ignores usage and can even get worse with more frames ( anomaly).");
+            summary.setText(sb.toString());
+        }
+
+        void clear() {
+            model.setRowCount(0);
+            summary.setText("");
+        }
+    }
+
+    // =====================================================================
+    // 4. SELF-TEST AND MAIN
+    // =====================================================================
+
+    private static boolean selfTest() {
+        Object[][] cases = {
+            // refs, frames, expected faults for FIFO, LRU, OPTIMAL
+            { "7, 0, 1, 2, 0, 3, 0, 4, 2, 3, 0, 3, 2, 1, 2, 0, 1, 7, 0, 1", 3, 15, 12, 9 },
+            { "1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5", 3, 9, 10, 7 },
+            { "1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5", 4, 10, 8, 6 },
+            { "1 2 1 2 1 2", 1, 6, 6, 6 },
+        };
+        boolean ok = true;
+        for (Object[] c : cases) {
+            List<Integer> refs = parseReferences((String) c[0]);
+            int frames = (Integer) c[1];
+            int[] expected = { (Integer) c[2], (Integer) c[3], (Integer) c[4] };
+            int[] actual = {
+                simulate(refs, frames, Algorithm.FIFO).faults,
+                simulate(refs, frames, Algorithm.LRU).faults,
+                simulate(refs, frames, Algorithm.OPTIMAL).faults };
+            boolean pass = Arrays.equals(expected, actual);
+            ok &= pass;
+            System.out.println((pass ? "PASS" : "FAIL") + "  frames=" + frames
+                    + "  expected=" + Arrays.toString(expected) + "  actual=" + Arrays.toString(actual));
+        }
+        for (String bad : new String[] { "", ",1,2", "1,,2", "1 a 2", "-3 1" }) {
+            boolean rejected;
+            try { parseReferences(bad); rejected = false; }
+            catch (IllegalArgumentException ex) { rejected = true; }
+            ok &= rejected;
+            System.out.println((rejected ? "PASS" : "FAIL") + "  rejects input \"" + bad + "\"");
+        }
+        return ok;
+    }
+
+    public static void main(String[] args) {
+        if (Arrays.asList(args).contains("--test")) {
+            System.exit(selfTest() ? 0 : 1);
+        }
+        SwingUtilities.invokeLater(() -> {
+            try {
+                UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
+            } catch (ClassNotFoundException | InstantiationException | IllegalAccessException
+                    | UnsupportedLookAndFeelException ignored) { }
+            new PageReplacementSimulator().setVisible(true);
+        });
+    }
+}
